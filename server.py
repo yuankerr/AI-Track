@@ -1,17 +1,23 @@
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from hashlib import sha256
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sqlite3
 from urllib.parse import urlsplit
+from uuid import UUID
 
 ROOT = Path(__file__).resolve().parent
 STATUSES = ("lead", "contact", "trial", "advance", "done")
 PRODUCTS = ("code", "maas")
 FIELDS = ("name", "sa", "bd", "developers", "tools", "scenario", "voucher", "product", "status", "feedback", "plan")
+
+
+class SaveConflict(Exception):
+    pass
 
 
 @contextmanager
@@ -42,6 +48,10 @@ def initialize(path):
         db.execute("""CREATE TABLE IF NOT EXISTS feedback_entries (
             id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(id) ON DELETE CASCADE,
             body TEXT NOT NULL, created_at TEXT NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS save_requests (
+            request_id TEXT PRIMARY KEY NOT NULL,
+            customer_id INTEGER REFERENCES customers(id) ON DELETE SET NULL,
+            fingerprint TEXT NOT NULL)""")
         existing = {row["name"] for row in db.execute("PRAGMA table_info(customers)")}
         if "voucher" not in existing:
             db.execute("ALTER TABLE customers ADD COLUMN voucher TEXT NOT NULL DEFAULT ''")
@@ -128,24 +138,9 @@ def handler_for(path):
                         cursor = db.execute("DELETE FROM customers WHERE id = ?", (customer_id,))
                         result = {"id": customer_id} if cursor.rowcount else None
                     else:
-                        changes["updated_at"] = datetime.now(timezone.utc).isoformat()
-                        feedback = changes.pop("feedback", "")
-                        if method == "POST":
-                            changes.update(contact="", channel="", feedback="")
-                            columns = ", ".join(changes)
-                            values = ", ".join("?" for _ in changes)
-                            cursor = db.execute(f"INSERT INTO customers ({columns}) VALUES ({values})",
-                                                tuple(changes.values()))
-                            customer_id = cursor.lastrowid
-                        else:
-                            assignments = ", ".join(f"{field} = ?" for field in changes)
-                            db.execute(f"UPDATE customers SET {assignments} WHERE id = ?",
-                                       (*changes.values(), customer_id))
-                        if feedback and (method == "POST" or db.execute("SELECT changes()").fetchone()[0]):
-                            db.execute("INSERT INTO feedback_entries(customer_id, body, created_at) VALUES (?, ?, ?)",
-                                       (customer_id, feedback, changes["updated_at"]))
-                        row = db.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
-                        result = customer_data(row, feedback_by_customer(db, customer_id).get(customer_id, [])) if row else None
+                        result = self.save_customer(db, method, customer_id, changes)
+            except SaveConflict as error:
+                return self.reply(409, {"error": str(error)})
             except (ValueError, UnicodeError) as error:
                 return self.reply(400, {"error": str(error)})
             except sqlite3.Error as error:
@@ -155,6 +150,50 @@ def handler_for(path):
                 return self.reply(404, {"error": "客户已被删除或不存在"})
             self.reply(201 if method == "POST" else 200, result)
 
+        def save_customer(self, db, method, customer_id, changes):
+            request_id = changes.pop("request_id", None)
+            expected = changes.pop("expected", {})
+            # Serialize the conflict check, request lookup and the write together.
+            db.execute("BEGIN IMMEDIATE")
+            if request_id:
+                fingerprint = sha256(json.dumps(
+                    [method, customer_id, changes, expected], sort_keys=True
+                ).encode("utf-8")).hexdigest()
+                replay = db.execute("SELECT * FROM save_requests WHERE request_id = ?", (request_id,)).fetchone()
+                if replay:
+                    if replay["fingerprint"] != fingerprint:
+                        raise SaveConflict("保存请求已用于其他内容")
+                    return self.saved_customer(db, replay["customer_id"])
+
+            if method == "PATCH":
+                current = db.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
+                if current is None:
+                    return None
+                if any(current[key] not in (previous, changes[key]) for key, previous in expected.items()):
+                    raise SaveConflict("资料已在其他窗口更新，请重新打开客户资料后再修改")
+
+            changes["updated_at"] = datetime.now(timezone.utc).isoformat()
+            feedback = changes.pop("feedback", "")
+            if method == "POST":
+                changes.update(contact="", channel="", feedback="")
+                columns = ", ".join(changes)
+                values = ", ".join("?" for _ in changes)
+                cursor = db.execute(f"INSERT INTO customers ({columns}) VALUES ({values})", tuple(changes.values()))
+                customer_id = cursor.lastrowid
+            else:
+                assignments = ", ".join(f"{field} = ?" for field in changes)
+                db.execute(f"UPDATE customers SET {assignments} WHERE id = ?", (*changes.values(), customer_id))
+            if feedback:
+                db.execute("INSERT INTO feedback_entries(customer_id, body, created_at) VALUES (?, ?, ?)",
+                           (customer_id, feedback, changes["updated_at"]))
+            if request_id:
+                db.execute("INSERT INTO save_requests(request_id, customer_id, fingerprint) VALUES (?, ?, ?)", (request_id, customer_id, fingerprint))
+            return self.saved_customer(db, customer_id)
+
+        def saved_customer(self, db, customer_id):
+            row = db.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
+            return customer_data(row, feedback_by_customer(db, customer_id).get(customer_id, [])) if row else None
+
         def read_changes(self, method):
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= 65536 or self.headers.get_content_type() != "application/json":
@@ -163,7 +202,21 @@ def handler_for(path):
                 data = json.loads(self.rfile.read(size).decode("utf-8"))
             except ValueError:
                 raise ValueError("请提交有效的 JSON 数据") from None
-            if not isinstance(data, dict) or not data or set(data).difference(FIELDS):
+            if not isinstance(data, dict):
+                raise ValueError("客户字段无效")
+            request_id = data.pop("request_id", None)
+            expected = data.pop("expected", {})
+            if request_id is not None:
+                try:
+                    if not isinstance(request_id, str) or str(UUID(request_id)) != request_id:
+                        raise ValueError
+                except ValueError:
+                    raise ValueError("保存请求编号无效") from None
+            if not data or set(data).difference(FIELDS):
+                raise ValueError("客户字段无效")
+            if (not isinstance(expected, dict) or (method != "PATCH" and expected)
+                    or any(key == "feedback" or key not in data or not isinstance(value, str)
+                           for key, value in expected.items())):
                 raise ValueError("客户字段无效")
             if method == "POST":
                 data = {field: data.get(field, "") for field in FIELDS}
@@ -184,7 +237,7 @@ def handler_for(path):
                 data["product"] = ",".join(item for item in PRODUCTS if item in selected)
             if "status" in data and data["status"] not in STATUSES:
                 raise ValueError("请选择有效的推进阶段")
-            return data
+            return {**data, "expected": expected, "request_id": request_id}
 
     return Handler
 

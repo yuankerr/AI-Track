@@ -90,6 +90,9 @@ const english = {
   "最后更新时间": "Last updated",
   "操作失败，请重试": "Operation failed. Try again.",
   "请提交有效的 JSON 数据": "Submit valid JSON.",
+  "保存请求编号无效": "Invalid save request ID.",
+  "保存请求已用于其他内容": "This save request ID was used for different content.",
+  "资料已在其他窗口更新，请重新打开客户资料后再修改": "This customer was updated in another window. Reopen the customer before editing.",
   "客户字段无效": "Invalid customer fields.",
   "研发人数须为非负整数": "Engineering headcount must be a non-negative integer.",
   "请输入客户名称": "Enter a customer name.",
@@ -160,7 +163,7 @@ async function request(method = "GET", id, body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await response.json();
-  if (!response.ok) throw Object.assign(new Error(data.error), {apiMessage: data.error});
+  if (!response.ok) throw Object.assign(new Error(data.error), {apiMessage: data.error, status: response.status});
   return data;
 }
 function Metric({label, count, symbol, color, detail}) {
@@ -208,6 +211,7 @@ function Editor({customer, onClose, onSave, onRemove}) {
   const [confirm, setConfirm] = useState(false);
   const [error, setError] = useState("");
   const dialog = useRef(null);
+  const saveRequest = useRef(null);
   useEffect(() => { dialog.current.showModal(); }, []);
   async function submit(action) {
     if (busy) return;
@@ -218,6 +222,24 @@ function Editor({customer, onClose, onSave, onRemove}) {
       setError(errorText(failure, t));
       setBusy(false);
     }
+  }
+  async function saveForm() {
+    const changes = Object.fromEntries(Object.entries(form)
+      .map(([key, value]) => [key, value.trim()])
+      .filter(([key, value]) => !customer.id || value !== (customer[key] ?? blank[key])));
+    if (customer.id && !Object.keys(changes).length) {
+      onClose();
+      return;
+    }
+    const expected = Object.fromEntries(Object.keys(changes)
+      .filter(key => customer.id && key !== "feedback")
+      .map(key => [key, customer[key] ?? blank[key]]));
+    const body = {...changes, expected};
+    const signature = JSON.stringify(body);
+    if (saveRequest.current?.signature !== signature) {
+      saveRequest.current = {signature, id: crypto.randomUUID()};
+    }
+    await onSave({...body, request_id: saveRequest.current.id});
   }
   const selected = selectedProducts(form);
   function field(key, label, placeholder, options) {
@@ -231,7 +253,7 @@ function Editor({customer, onClose, onSave, onRemove}) {
   }
   return h("dialog", {ref: dialog, onCancel: event => {event.preventDefault(); if (!busy) onClose();},
     "aria-labelledby": "editor-title"},
-    h("form", {onSubmit: event => {event.preventDefault(); submit(() => onSave(form));}},
+    h("form", {onSubmit: event => {event.preventDefault(); submit(saveForm);}},
       h("header", {className: "editor-head"},
         h("h2", {id: "editor-title"}, customer.id ? t("编辑客户") : t("新增客户")),
         h("button", {className: "icon-button", type: "button", onClick: onClose, disabled: busy, "aria-label": t("关闭")}, icon("close"))),
@@ -263,11 +285,15 @@ function Editor({customer, onClose, onSave, onRemove}) {
           !confirm && h("button", {className: "primary", disabled: busy || !form.product}, busy ? t("保存中…") : t("保存客户"))))));
 }
 function App() {
-  const [language, setLanguage] = useState(() => localStorage.getItem("board-language") === "en" ? "en" : "zh-CN");
+  const [language, setLanguage] = useState(() => {
+    try { return localStorage.getItem("board-language") === "en" ? "en" : "zh-CN"; }
+    catch { return "zh-CN"; }
+  });
   const [exporting, setExporting] = useState(false);
   const t = (message, values = {}) => translate(language, message, values);
   useEffect(() => {
-    localStorage.setItem("board-language", language);
+    try { localStorage.setItem("board-language", language); }
+    catch { /* Language selection still applies while the page is open. */ }
     document.documentElement.lang = language;
     document.title = t("云拓") + " · " + t("客户推进工作台");
     setNotice(null);
@@ -331,9 +357,10 @@ function App() {
     setPending({id: customer.id, status});
     setNotice(null);
     try {
-      replace(await request("PATCH", customer.id, {status}));
+      replace(await request("PATCH", customer.id, {status, expected: {status: customer.status}}));
       setNotice({text: t("已移至「{stage}」", {stage: t(stages.find(stage => stage.id === status).label)})});
     } catch (error) {
+      if (error.status === 409) await refresh();
       setNotice({text: t("状态保存失败。请重试。") + " " + errorText(error, t), error: true});
     } finally {
       setPending(null);
@@ -341,7 +368,12 @@ function App() {
     }
   }
   async function save(form) {
-    replace(await request(editor.id ? "PATCH" : "POST", editor.id, form));
+    try {
+      replace(await request(editor.id ? "PATCH" : "POST", editor.id, form));
+    } catch (error) {
+      if (error.status === 409) await refresh();
+      throw error;
+    }
     setEditor(null);
     setNotice({text: t("客户资料已保存")});
   }
